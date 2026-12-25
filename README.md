@@ -1,118 +1,74 @@
 # velocity-ctr-service
 
-## Overview
+Which mobile ad impressions get clicked? This project answers that in SQL, trains a click
+prediction model on real data, and serves the model through a small FastAPI endpoint.
 
-`velocity-ctr-service` is a high-throughput, low-latency click-through rate (CTR) prediction engine built for mobile advertising. It combines synthetic ad-tech data generation, a lightweight Scikit-Learn inference pipeline, and a FastAPI-powered prediction endpoint to showcase an engineering-ready architecture for real-time systems.
+## Data
 
-This project is designed to clearly demonstrate:
+[Avazu click-through data](https://www.kaggle.com/c/avazu-ctr-prediction/data), 21 to 30 October 2014,
+downloaded from the [reczoo/Avazu_x4](https://huggingface.co/datasets/reczoo/Avazu_x4) mirror.
+I use a random sample of 1,000,000 rows from its 32.3 million row training file.
+The data is not included in this repo.
 
-- sub-10ms inference potential for request handling
-- clean separation between feature lookup, preprocessing, and model inference
-- robust deployment-ready API structure
+## Findings (SQL, in `sql/`)
 
-## Key Architectural Highlights
+| Question | Answer |
+|---|---|
+| Overall click-through rate (CTR) | 16.95% |
+| Websites vs apps | Websites 19.79%, apps 11.93%. Websites were ahead on all 10 days |
+| Banner position 1 vs 0, all traffic | Position 1 looks better: 18.21% vs 16.45% |
+| Same comparison inside each channel | Position 0 is better: apps 12.12% vs 9.04%, websites 20.12% vs 19.30% |
 
-- **FastAPI inference endpoint**: Minimal request overhead with startup-loaded model state and a streamlined prediction flow.
-- **Mock low-latency feature store**: A fast in-memory dictionary simulates user profiling lookups for `device_os` and `app_category`.
-- **Decoupled Scikit-Learn pipeline**: A `ColumnTransformer` plus one-hot encoding and logistic regression pipeline is serialized to `ctr_model.pkl` for runtime reuse.
-- **Startup model initialization**: The model loads once at startup using FastAPI lifecycle events so each request only runs inference.
-- **Synthetic data training**: `train.py` generates a realistic ad-tech dataset and trains on a mix of device, ad placement, app category, and hourly context.
+The last two rows disagree because of the traffic mix (Simpson's paradox). Position 1 is mostly
+website traffic, which clicks more anyway.
 
-## Repository Structure
+**Recommendation:** report and compare CTR separately for apps and websites. Do not move ads to
+position 1 based on the overall number; test it first with an A/B experiment.
 
-- `train.py` — synthetic data generation, model training, and `ctr_model.pkl` export
-- `app.py` — FastAPI server, startup model loading, in-memory feature retrieval, prediction endpoint
-- `benchmark.py` — sequential latency benchmark with client-side timing and professional console reporting
-- `README.md` — project summary, performance metrics, and quick-start guide
+## Model
 
-## Tech Stack
+Logistic regression on 8 fields, trained on 21 to 28 October and tested on 29 and 30 October.
 
-- Python 3.11+ (recommended)
-- FastAPI for high-performance HTTP serving
-- Scikit-Learn for inference pipeline and model training
-- Pandas / NumPy for feature handling and benchmarking
-- Joblib for model serialization
-- Uvicorn as the ASGI production server
+| Scoring method | AUC | Log loss | Clicks found in top 20% of impressions |
+|---|---|---|---|
+| Same score for every ad | 0.500 | 0.444 | 20.0% |
+| Banner position only | 0.525 | 0.443 | 22.2% |
+| Logistic regression | 0.725 | 0.398 | 41.1% |
 
-## Local Benchmark Performance
+AUC is the chance that a clicked impression is scored above an unclicked one. Accuracy is not used,
+because always predicting "no click" would already be about 83% accurate.
 
-The service was benchmarked using `benchmark.py` against the running FastAPI endpoint.
+So the 20% of impressions the model ranks highest hold about 41% of all clicks, twice what a
+random pick would find.
 
-| Metric                        | Value    |
-|------------------------------|----------|
-| Total Requests Processed     | 200      |
-| Average Latency              | 3.18 ms  |
-| Median Latency (p50)         | 3.00 ms  |
-| p99 Latency                  | 6.00 ms  |
+## Limits
 
-## Quick Start
+- The data is from 2014 and only 10 days long.
+- A 17% CTR is far higher than typical ad campaigns, so the public sample is likely not raw traffic.
+- IDs and categories are anonymised, so a category cannot be named.
+- These are observed differences, not proof of cause.
 
-Follow these steps to run the service locally.
+## Run it
 
-### 1. Activate the virtual environment
+Python 3.11 or newer. Download `Avazu_x4.zip` (1.3 GB) from the mirror above.
 
-```powershell
-cd c:\Users\Karthik Reddy\velocity-ctr-service
-Set-ExecutionPolicy -Scope Process -ExecutionPolicy RemoteSigned
-& .\venv\Scripts\Activate.ps1
-```
-
-### 2. Install dependencies
-
-If `requirements.txt` exists:
-
-```powershell
+```bash
 pip install -r requirements.txt
+python prepare_data.py path/to/Avazu_x4.zip   # builds data/avazu_sample.db (a few minutes)
+python analysis.py                            # runs every query in sql/
+python train.py                               # prints the model table, saves ctr_model.pkl
+uvicorn app:app --port 8000
 ```
 
-If not, install the core dependencies directly:
+Then open http://127.0.0.1:8000/docs to try the endpoint. Example request body:
 
-```powershell
-pip install fastapi uvicorn scikit-learn pandas numpy joblib requests
+```json
+{"ad_id": "ad_1", "banner_pos": "0", "site_id": "1fbe01fe", "site_category": "28905ebd",
+ "app_id": "ecad2386", "app_category": "07d7df22", "device_type": "1",
+ "device_conn_type": "0", "hour_of_day": 14}
 ```
 
-### 3. Train the model
+With the server running, `python benchmark.py` times 200 requests sent one after another.
+On a 4-core cloud machine: p50 17 ms, p99 24 ms. This is not a concurrent load test.
 
-```powershell
-python train.py --rows 50000 --out ctr_model.pkl
-```
-
-### 4. Run the FastAPI server
-
-```powershell
-uvicorn app:app --host 0.0.0.0 --port 8001 --workers 1
-```
-
-> If port `8000` is unavailable, use `8001` or another open port.
-
-### 5. Run the benchmark
-
-```powershell
-python benchmark.py
-```
-
-## Example Request
-
-```powershell
-curl -X POST "http://127.0.0.1:8001/predict_ctr" \
-  -H "Content-Type: application/json" \
-  -d '{"user_id":"user_101","ad_id":"ad_999","ad_position":"banner"}'
-```
-
-## Why This Project Stands Out
-
-This repository is not only a working prediction service, but also a strong example of practical machine learning engineering:
-
-- clean separation between model training and inference
-- efficient runtime design for real-time scoring
-- clear benchmarking methodology for latency validation
-- ready-to-present structure for recruiters and hiring managers
-
-## Next Steps
-
-Potential extensions for a production-ready release include:
-
-- replacing the mock feature store with a real-time feature store (Redis, Cassandra, etc.)
-- adding async request batching or worker autoscaling
-- deploying in Docker or Kubernetes for horizontal scaling
-- adding unit tests and CI/CD pipelines
+Tests need no data: `pip install -r requirements-dev.txt`, then `pytest`.

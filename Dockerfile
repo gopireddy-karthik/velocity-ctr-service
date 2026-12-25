@@ -5,7 +5,7 @@ WORKDIR /app
 COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
 
-COPY train.py app.py benchmark.py ./
+COPY prepare_data.py train.py app.py benchmark.py ./
 COPY ctr_model.pkl .
 
 EXPOSE 8000

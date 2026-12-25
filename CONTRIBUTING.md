@@ -24,7 +24,3 @@ Use standard Python formatting conventions. Format with `black` and lint with `f
 2. Make your changes
 3. Run tests to ensure everything passes
 4. Submit a pull request
-
-## Performance Requirements
-
-Maintain sub-10ms average latency for prediction requests.

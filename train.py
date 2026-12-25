@@ -1,107 +1,86 @@
+"""Train a click model on the earlier days and judge it on the last two.
+
+Usage:  python prepare_data.py <data file>   then   python train.py
+"""
 import argparse
-import os
+import sqlite3
+
 import joblib
 import numpy as np
 import pandas as pd
-from sklearn.pipeline import Pipeline
 from sklearn.compose import ColumnTransformer
-from sklearn.preprocessing import OneHotEncoder, StandardScaler
 from sklearn.linear_model import LogisticRegression
-from sklearn.model_selection import train_test_split
+from sklearn.metrics import log_loss, roc_auc_score
+from sklearn.pipeline import Pipeline
+from sklearn.preprocessing import OneHotEncoder
+
+from prepare_data import DB_PATH
+
+FEATURES = [
+    "banner_pos", "site_id", "site_category", "app_id", "app_category",
+    "device_type", "device_conn_type", "hour_of_day",
+]
+TEST_DAYS = 2
 
 
-def generate_synthetic_data(n_rows=50000, random_state=42):
-    rng = np.random.default_rng(random_state)
-    device_os_choices = ["iOS", "Android", "Other"]
-    ad_position_choices = ["banner", "native", "interstitial"]
-    app_category_choices = ["Gaming", "Social", "News"]
-
-    device_os = rng.choice(device_os_choices, size=n_rows, p=[0.35, 0.55, 0.10])
-    ad_position = rng.choice(ad_position_choices, size=n_rows, p=[0.6, 0.25, 0.15])
-    app_category = rng.choice(app_category_choices, size=n_rows, p=[0.4, 0.4, 0.2])
-    hour_of_day = rng.integers(0, 24, size=n_rows)
-
-    df = pd.DataFrame({
-        "device_os": device_os,
-        "ad_position": ad_position,
-        "app_category": app_category,
-        "hour_of_day": hour_of_day,
-    })
-
-    base_prob = np.full(n_rows, 0.01)
-    base_prob += np.where(df["device_os"] == "iOS", 0.03, 0.0)
-    base_prob += np.where(df["app_category"] == "Social", 0.02, 0.0)
-    base_prob += np.where(df["ad_position"] == "interstitial", 0.015, 0.0)
-    base_prob += np.where((df["hour_of_day"] >= 18) & (df["hour_of_day"] <= 22), 0.01, 0.0)
-    base_prob += np.where((df["hour_of_day"] >= 7) & (df["hour_of_day"] <= 9), 0.005, 0.0)
-    base_prob += np.where((df["device_os"] == "iOS") & (df["app_category"] == "Social"), 0.02, 0.0)
-
-    probs = np.clip(base_prob, 0.0, 0.99)
-    clicks = rng.binomial(1, probs)
-    df["click"] = clicks
-    return df
+def split_by_day(table: pd.DataFrame, test_days: int = TEST_DAYS):
+    """Train on the past and test on the future, as the model would be used."""
+    first_test_day = sorted(table["day"].unique())[-test_days]
+    return table[table["day"] < first_test_day], table[table["day"] >= first_test_day]
 
 
-def build_pipeline(categorical_features, numerical_features, random_state=42):
-    # Handle OneHotEncoder constructor differences across scikit-learn versions
-    try:
-        ohe = OneHotEncoder(handle_unknown="ignore", sparse=False)
-    except TypeError:
-        ohe = OneHotEncoder(handle_unknown="ignore", sparse_output=False)
-
-    preprocessor = ColumnTransformer(
-        transformers=[
-            ("cat", ohe, categorical_features),
-            ("num", StandardScaler(), numerical_features),
-        ]
-    )
-
-    clf = LogisticRegression(solver="liblinear", C=1.0, max_iter=200, random_state=random_state)
-
-    pipeline = Pipeline([("preprocessor", preprocessor), ("clf", clf)])
-    return pipeline
+def build_model(min_frequency: int = 50) -> Pipeline:
+    # Values seen fewer than `min_frequency` times share one "rare" column.
+    encoder = OneHotEncoder(handle_unknown="infrequent_if_exist", min_frequency=min_frequency)
+    return Pipeline([
+        ("encode", ColumnTransformer([("categories", encoder, FEATURES)])),
+        ("classify", LogisticRegression(max_iter=1000)),
+    ])
 
 
-def train_and_save(df, output_path="ctr_model.pkl", random_state=42):
-    X = df.drop(columns=["click"])
-    y = df["click"]
+def baseline_scores(train: pd.DataFrame, test: pd.DataFrame) -> np.ndarray:
+    """The rule to beat: each banner position's past click rate."""
+    rates = train.groupby("banner_pos")["click"].mean()
+    return test["banner_pos"].map(rates).fillna(train["click"].mean()).to_numpy()
 
-    cat_feats = ["device_os", "ad_position", "app_category"]
-    num_feats = ["hour_of_day"]
 
-    print("Building pipeline...")
-    pipeline = build_pipeline(cat_feats, num_feats, random_state=random_state)
+def clicks_captured(clicked: pd.Series, scores: np.ndarray, top_share: float = 0.2) -> float:
+    """Share of all clicks found in the `top_share` highest-scored impressions."""
+    order = np.argsort(-scores, kind="stable")[: int(len(scores) * top_share)]
+    return float(clicked.to_numpy()[order].sum() / clicked.sum())
 
-    print("Splitting data and training model...")
-    X_train, X_val, y_train, y_val = train_test_split(X, y, test_size=0.1, random_state=random_state)
-    pipeline.fit(X_train, y_train)
 
-    train_score = pipeline.score(X_train, y_train)
-    val_score = pipeline.score(X_val, y_val)
-    print(f"Training score: {train_score:.4f}")
-    print(f"Validation score: {val_score:.4f}")
-
-    out_dir = os.path.dirname(output_path)
-    if out_dir and not os.path.exists(out_dir):
-        os.makedirs(out_dir, exist_ok=True)
-
-    print(f"Saving trained pipeline to {output_path}...")
-    joblib.dump(pipeline, output_path)
-    print("Save complete.")
+def evaluate(clicked: pd.Series, scores: np.ndarray) -> dict:
+    return {
+        "AUC": roc_auc_score(clicked, scores),
+        "log loss": log_loss(clicked, scores),
+        "clicks in top 20%": clicks_captured(clicked, scores),
+    }
 
 
 def main():
-    parser = argparse.ArgumentParser(description="Train a CTR logistic regression model on synthetic data")
-    parser.add_argument("--rows", type=int, default=50000, help="Number of synthetic rows to generate")
-    parser.add_argument("--out", type=str, default="ctr_model.pkl", help="Output path for the trained model")
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--out", default="ctr_model.pkl")
     args = parser.parse_args()
 
-    print(f"Generating synthetic dataset ({args.rows} rows)...")
-    df = generate_synthetic_data(n_rows=args.rows)
-    print("Data generation complete. Sample:")
-    print(df.head())
+    with sqlite3.connect(DB_PATH) as db:
+        table = pd.read_sql_query("SELECT * FROM impressions", db)
+    train, test = split_by_day(table)
+    model = build_model().fit(train[FEATURES], train["click"])
 
-    train_and_save(df, output_path=args.out)
+    results = {
+        "same score for every ad": evaluate(test["click"], np.full(len(test), train["click"].mean())),
+        "banner position only": evaluate(test["click"], baseline_scores(train, test)),
+        "logistic regression": evaluate(test["click"], model.predict_proba(test[FEATURES])[:, 1]),
+    }
+    # With one score for every ad there is no "top 20%": a random pick finds 20%.
+    results["same score for every ad"]["clicks in top 20%"] = 0.2
+
+    print(f"Train rows: {len(train):,}  Test rows: {len(test):,} (last {TEST_DAYS} days)")
+    print(pd.DataFrame(results).T.round(4).to_string())
+
+    joblib.dump(model, args.out)
+    print(f"Saved model to {args.out}")
 
 
 if __name__ == "__main__":
